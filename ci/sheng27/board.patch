@@ -1,0 +1,596 @@
+--- a/package/CpuFreqProbe.cpp
++++ b/package/CpuFreqProbe.cpp
+@@ -51,6 +51,7 @@
+ #include "ShengPowerPolicy.h"
+ #include "ThermalProbe.h"
+ #include "ThermalPolicy.h"
++#include "ShengUiBurst.h"
+ 
+ extern "C" {
+ char native_cpufreq_row[120];
+@@ -306,6 +307,7 @@
+ bool gThermalLegacy = false;
+ bool gEShedEnabled = true;
+ unsigned gGoldShedMode = 1u;
++unsigned gUiBurstGuard = 0u;
+ bool gD2ShedTurbo = false;
+ uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
+ volatile uint32_t gAppliedPsciParkedMask = 0u;
+@@ -952,6 +954,7 @@
+     bool haveLastValidTsnap = false;
+     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
+     sheng_gold_shed_state goldShedSt = {};
++    ShengUiWindow uiWindow = {};
+     sheng_render_workload_state renderWorkloadSt = {};
+     sheng_game_knee_state gameKneeSt = {};
+     sheng_mem_bcm_cap_state memBcmCapSt = {};
+@@ -976,6 +979,7 @@
+                 brightQuiet = false;
+                 l3IdleSt = {};
+                 goldShedSt = {};
++                uiWindow = {};
+                 renderWorkloadSt = {};
+                 gameKneeSt = {};
+                 memBcmCapSt = {};
+@@ -1003,6 +1007,7 @@
+             d1ClipHoldNs = 0;
+             d1ActiveHoldNs = 0;
+             goldShedSt = {};
++            uiWindow = {};
+             renderWorkloadSt = {};
+             gameKneeSt = {};
+             memBcmCapSt = {};
+@@ -1032,7 +1037,8 @@
+         if (&sheng_sched_low_power)
+             __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
+         const uint32_t nowHid = hidActivity();
+-        if (nowHid != hidCount) {
++        const bool newHid = nowHid != hidCount;
++        if (newHid) {
+             hidCount = nowHid;
+             const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+             if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
+@@ -1160,9 +1166,18 @@
+         const bool schedReady = ready[0] && ready[1] && ready[2] && kCpus == 8 &&
+             &sched_perfcontrol_update_recommended_cores && armInitDone;
+         const unsigned effGoldShedMode = (gThermalLegacy || panelOff || powerMode == SHENG_PM_LOW_POWER) ? 0u : gGoldShedMode;
++        // The mask still comes from the stock governor, not from a competing
++        // writer. Qualify only an initial CPU6 avoidance request, never a release.
++        const bool delayPark = gUiBurstGuard && sheng_ui_delay_park(
++            &uiWindow, powerMode == SHENG_PM_AUTO, effGoldShedMode, schedReady, boost, newHid,
++            renderFraming, goldShedSt.active || goldShedSt.mt_hold_ns,
++            d2Clipped || d2SevereClip || d2Stage2Clip || pLmhActive || effPressure ||
++                gameKneeActive || antiLmhActive || gMemThermalActive || !hasRenderTelemetry ||
++                !hasGpuRender || !(&sheng_gpu_busy_pm),
++            (uint32_t)busy[2], d1HotCores, gpuBusyPm, tsnapFresh ? &tsnap : nullptr, thermNowNs, ns) != 0;
+         const uint32_t wantRecMask = sheng_gold_shed_update_ex(
+             &goldShedSt, effGoldShedMode, schedReady ? 1 : 0,
+-            renderFraming ? 1 : 0, (uint32_t)busy[2],
++            renderFraming && !delayPark ? 1 : 0, (uint32_t)busy[2],
+             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
+             effPressure, ns, gpuBusyPm, d1SumBusy);
+         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
+@@ -1679,6 +1694,11 @@
+     PE_parse_boot_argn("cpufreq-thermal-legacy", &thermalLegacy, sizeof(thermalLegacy));
+     PE_parse_boot_argn("cpufreq-e-shed", &eShedEn, sizeof(eShedEn));
+     PE_parse_boot_argn("edge-gold-lmh-shed", &goldShedEn, sizeof(goldShedEn));
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    unsigned uiArg = 1u;
++    const bool haveUiArg = PE_parse_boot_argn("sheng-ui-burst", &uiArg, sizeof(uiArg));
++    gUiBurstGuard = !haveUiArg || uiArg == 1u;
++#endif
+     PE_parse_boot_argn("cpufreq-d2-shed-turbo", &d2ShedTurbo, sizeof(d2ShedTurbo));
+     uint32_t d1LmhCapMHz = 0;
+     const bool haveD1CapArg = PE_parse_boot_argn("cpufreq-d1-lmh-cap", &d1LmhCapMHz, sizeof(d1LmhCapMHz));
+--- a/package/KeyboardProbe.cpp
++++ b/package/KeyboardProbe.cpp
+@@ -38,6 +38,7 @@
+ extern "C" {
+ #include "GeniI2c.h"
+ #include "Wn8030.h"
++#include "ShengCoverWake.h"
+ #include "QcomRpmh.h"
+ #include "TouchBoard.h"
+ #include "KeyboardTrace.h"
+@@ -90,6 +91,7 @@
+ extern "C" {volatile uint32_t native_keyboard_auth[8];}
+ extern "C" {volatile uint64_t native_keyboard_last_input_abs;}
+ extern "C" {volatile uint32_t sheng_screen_blanked;}
++extern "C" {volatile uint32_t sheng_keyboard_wake_token, sheng_keyboard_wake_attachment;}
+ extern "C" {
+ extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
+ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+@@ -143,6 +145,7 @@
+ }
+ 
+ struct Keyboard {
++    ShengCoverGuard wakeGuard;
+     Region gccLow, gcc1e, gcc23, gccVote, se;
+     Region pin[8];
+     GeniI2c bus;
+@@ -526,19 +529,78 @@
+     return panelOff || screenExplicitlyBlanked() || sleeping;
+ }
+ 
+-void tickleUserActivity(uint64_t now) {
++bool tickleUserActivity(uint64_t now, bool resume = false) {
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     Keyboard *kb = gKb;
+-    if (kb->lid || kb->tablet) return;
+-    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+-    if (!wn8030_rate_limit_elapsed(kb->lastUserActivityMs, now, WN8030_USER_ACTIVITY_MIN_MS)) return;
++    if (kb->lid || kb->tablet) return false;
++    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return false;
++    if (!resume && !wn8030_rate_limit_elapsed(kb->lastUserActivityMs, now, WN8030_USER_ACTIVITY_MIN_MS)) return false;
+     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+         kb->lastUserActivityMs = now ? now : 1;
+         root->requestUserActive(kb->hid ? kb->hid : static_cast<IOService *>(root), "sheng keyboard");
++        return true;
+     }
+ #else
+     (void)now;
++    (void)resume;
+ #endif
++    return false;
++}
++
++// Run only in the regular WN8030 worker. Never read I2C from a sleep hook.
++bool handleCoverWake(uint64_t now, const uint8_t *report, unsigned length) {
++    uint32_t token = __atomic_load_n(&sheng_keyboard_wake_token, __ATOMIC_ACQUIRE);
++    Keyboard *kb = gKb;
++    auto &guard = kb->wakeGuard;
++    if (!token) {
++        if (guard.seq) guard = {};
++        return false;
++    }
++    if ((token & SHENG_COVER_ACK) && !guard.held) return false;
++    const auto attachment = __atomic_load_n(&sheng_keyboard_wake_attachment, __ATOMIC_RELAXED);
++    if ((uint32_t)native_keyboard_stats[8] != attachment) {
++        guard = {};
++        return report && (displayBlanked() || !kb->inputEnabled);
++    }
++    const bool ok = kb->hid && kb->inputEnabled && kb->link.attached &&
++        (native_keyboard_stats[8]&3) == 1 && !kb->detachPending && kb->cyclePhase == 0 &&
++        !kb->lid && !kb->tablet && !screenExplicitlyBlanked() && level(PinLid) && level(PinTablet);
++    const bool asleep = &sheng_system_sleeping &&
++        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0;
++    unsigned action = sheng_cover_guard(&guard, token, now, ok, asleep, report, length);
++    // An active-low line can stay asserted across deep resume without a
++    // second edge. Bring forward the existing worker poll ONCE, without
++    // bypassing the service's retry/recovery or inventing an IRQ count.
++    if (!asleep && ok && !report && guard.waiting && !guard.confirmed && !guard.rechecked) {
++        guard.rechecked=1;
++        if (!kb->service.recovering && !kb->service.retryDue &&
++            kb->service.seen==__atomic_load_n(&kb->mcuIrqs,__ATOMIC_ACQUIRE) &&
++            !level(PinIrq) && kb->hallPoll>now) kb->hallPoll=now;
++    }
++    if (guard.expired && report && displayBlanked() && !asleep && ok && !guard.held) {
++        // A previous non-key IRQ may have left the display in dark wake.
++        // Do not replay a stale event or let a touch/release tickle the root.
++        if (sheng_cover_press(report,length)!=1) return true;
++        guard = {};
++        action = sheng_cover_guard(&guard,token,now,true,false,report,length);
++    }
++    if ((action & SHENG_COVER_WAKE) &&
++        __atomic_load_n(&sheng_keyboard_wake_token,__ATOMIC_ACQUIRE)==token) {
++        if (tickleUserActivity(now,true)) {
++            const uint32_t confirmed = token | SHENG_COVER_ACK;
++            if (__atomic_compare_exchange_n(&sheng_keyboard_wake_token, &token, confirmed, false,
++                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                __atomic_store_n(&native_keyboard_last_input_abs, mach_absolute_time(), __ATOMIC_RELEASE);
++                kb->lastInputMs = now;
++                IOLog("sheng keyboard: cover wake confirmed\n");
++            }
++        } else {
++            // PM root was not ready after resume. Retry on the next worker
++            // pass, still bounded by the same confirmation deadline.
++            guard.waiting=guard.confirmed=1;
++        }
++    }
++    return (action & SHENG_COVER_DROP) != 0;
+ }
+ 
+ // The controller's side of the input state: touchpad reports, indicator LEDs and the backlight.
+@@ -886,6 +948,7 @@
+     kb_trace_push(&kb->trace, now, traceKind(kind));
+     switch (kind) {
+     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
++        if (handleCoverWake(now64, f.report, f.length)) break;
+         if (kb->hid && kb->inputEnabled && !screenExplicitlyBlanked()) {
+             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
+             if (f.kind == Wn8030Keyboard && wn8030_is_typing_key(f.report)) {
+@@ -1093,6 +1156,9 @@
+             readHall();
+             kb->service.statePending = kb->link.attached;
+         }
++        // A down/up may have been read before SystemHasPoweredOn.
++        if (__atomic_load_n(&sheng_keyboard_wake_token, __ATOMIC_ACQUIRE))
++            (void)handleCoverWake(nowMs(), nullptr, 0);
+         const bool blankNow = displayBlanked();
+         if (blankNow != kb->lastBlanked) {
+             kb->lastBlanked = blankNow;
+@@ -1149,6 +1215,9 @@
+             if (idleDue < due) due = idleDue;
+         }
+         const uint64_t current = nowMs();
++        if (kb->wakeGuard.confirmed)
++            due = sheng_cover_deadline(&kb->wakeGuard, __atomic_load_n(&sheng_keyboard_wake_token, __ATOMIC_ACQUIRE),
++                                       current, due);
+         assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
+         if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
+             (kb->detachPending && kb->detachDueMs <= nowMs()) ||
+--- a/package/ShengSleep.cpp
++++ b/package/ShengSleep.cpp
+@@ -1,9 +1,10 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // sheng's wake sources for macOS platform sleep (boot-arg platform-sleep=1), given to ArmCpu (drivers/ArmCpu, armcpu_sleep_register),
+ // which calls them on the boot core with interrupts masked while the other cores are off: the lid (TLMM GPIO 171 on the TLMM summary
+-// interrupt) and the power key (ButtonProbe.cpp, sheng_buttons_sleep_check). The logic is ShengSleep.h's.
+-// - prepare: saves the 210 pins' INTR_CFG, turns every enable off but the lid's (level high when the lid was closed as the sleep began).
+-// - should_wake: the lid's level, or the power key's check; a lid read closed has its status cleared, so the summary drops.
++// interrupt), a qualified keyboard cover on the same SPI, and the power key (ButtonProbe.cpp, sheng_buttons_sleep_check).
++// - prepare: save INTR_CFG; keep only the eligible lid and cover among AP pins.
++// - should_wake: distinguish lid, cover and power. A cover IRQ is only a candidate for dark resume.
++//   KeyboardProbe's regular worker must see a valid press before requesting user activity.
+ // - restore: writes the saved INTR_CFG back. Statuses latched while asleep stay, for their drivers once interrupts are on again.
+ // A system sleep/wake interest reads the lid as the sleep begins and, after a wake by the lid or the power key, claims the wake and asks
+ // the power manager for user activity, so that the system wakes fully (display on) rather than dark; it logs the wake and ArmCpu's
+@@ -24,6 +25,11 @@
+ #include "TouchBoard.h"
+ }
+ #include "ShengPowerPolicy.h"
++#include "ShengCoverWake.h"
++extern "C" {
++extern volatile uint32_t sheng_keyboard_wake_token __attribute__((weak_import));
++extern volatile uint32_t sheng_keyboard_wake_attachment __attribute__((weak_import));
++}
+ 
+ // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
+ struct armcpu_sleep_board {
+@@ -126,6 +132,26 @@
+ uintptr_t gTlmm;
+ uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
+ volatile int gLidClosedAtSleep;
++bool gCoverWake, gCoverArmed, gSharedWake;
++uint32_t gCoverSeq, gCoverAttachment, gCoverMisses;
++
++bool coverWakeEnabled() {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    unsigned cover = 1;
++    return !PE_parse_boot_argn("sheng-cover-wake", &cover, sizeof cover) || cover == 1;
++#else
++    return false;
++#endif
++}
++
++// Both calls precede sleeping: normal WillSleep or dark resleep (prepare
++// runs with the other cores off). Exchange invalidates any queued old tap.
++void retireCoverTicket() {
++    if (!gCoverWake || !&sheng_keyboard_wake_token) return;
++    uint32_t prior = __atomic_exchange_n(&sheng_keyboard_wake_token, 0u, __ATOMIC_ACQ_REL);
++    if (prior & SHENG_COVER_ACK) gCoverMisses = 0;
++    else if (prior && gCoverMisses < SHENG_COVER_TRIES) ++gCoverMisses;
++}
+ volatile int gSource;   // sheng_wake_source of the last wake
+ const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
+ 
+@@ -149,6 +175,19 @@
+     const bool pendingOpenWake = sheng_sleep_pending_open_wake(
+         activeGen, intentGen, curLidClosed, wakeOnLid ? 1 : 0) != 0;
+     const int closedAtSleep = gLidClosedAtSleep || curLidClosed || pendingOpenWake;
++    retireCoverTicket();
++    gSharedWake = gCoverArmed = false;
++    if (gCoverWake && !closedAtSleep && &sheng_keyboard_wake_token &&
++        &sheng_keyboard_wake_attachment && &native_keyboard_stats) {
++        constexpr auto c = SHENG_COVER_GPIO;
++        gCoverArmed = sheng_cover_armable(gCoverMisses, gSaved[c], *reg(c,kIntrStatus),
++            native_keyboard_stats, !curLidClosed, (*reg(SHENG_FOLD_GPIO,kIo) & 1u) != 0);
++        if (gCoverArmed) {
++            gSharedWake = true;
++            gCoverAttachment = (uint32_t)native_keyboard_stats[8];
++            gAsleep[c] = gSaved[c];
++        }
++    }
+     const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], closedAtSleep);
+     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
+                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
+@@ -164,7 +203,22 @@
+ 
+ int shouldWake(uint32_t intid) {
+     if (intid == SHENG_SLEEP_LID_INTID) {
+-        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
++        // A shared summary with an already-open lid is not a lid transition.
++        if ((!gSharedWake || (*reg(SHENG_SLEEP_LID_GPIO,kIntrStatus) & 1u)) &&
++            sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {
++            gSource = ShengWakeLid;
++            return 1;
++        }
++        if (gCoverArmed && (*reg(SHENG_COVER_GPIO,kIntrStatus) & 1u)) {
++            if (!lidClosed() && (*reg(SHENG_FOLD_GPIO,kIo) & 1u)) {
++                // Leave the edge latched for KeyboardProbe's normal TLMM ISR.
++                gSource = ShengWakeCover;
++                return 1;
++            }
++            gAsleep[SHENG_COVER_GPIO] &= ~SHENG_SLEEP_INTR_ENABLE;
++            *reg(SHENG_COVER_GPIO,kIntrCfg) = gAsleep[SHENG_COVER_GPIO];
++            gCoverArmed = false;
++        }
+         *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+         barrier();
+         sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
+@@ -175,6 +229,17 @@
+ }
+ 
+ void restore() {
++    if (gCoverWake && &sheng_keyboard_wake_token && &sheng_keyboard_wake_attachment) {
++        if (gCoverArmed && gSource == ShengWakeCover) {
++            gCoverSeq = gCoverSeq == SHENG_COVER_SEQ ? 1u : gCoverSeq + 1u;
++            __atomic_store_n(&sheng_keyboard_wake_attachment, gCoverAttachment, __ATOMIC_RELAXED);
++            __atomic_store_n(&sheng_keyboard_wake_token, gCoverSeq, __ATOMIC_RELEASE);
++        } else if (gSource == ShengWakeLid || gSource == ShengWakePower) {
++            gCoverMisses = 0;
++            __atomic_store_n(&sheng_keyboard_wake_token, 0u, __ATOMIC_RELEASE);
++        }
++    }
++    gSharedWake = gCoverArmed = false;
+     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
+         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
+     }
+@@ -212,6 +277,7 @@
+     case kIOMessageSystemWillSleep: {
+         const uint32_t sleepGen = nextSleepGen();
+         gSource = ShengWakeNone;
++        retireCoverTicket();
+         gLidClosedAtSleep = lidClosed();
+         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+         const uint64_t freshState = sheng_sleep_state_pack(sleepGen, 0u);
+@@ -265,7 +331,7 @@
+         break;
+     }
+     case kIOMessageSystemWillPowerOn:
+-        if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
++        if (root && (gSource == ShengWakeLid || gSource == ShengWakePower)) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+         break;
+     case kIOMessageSystemHasPoweredOn: {
+         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
+@@ -303,6 +369,7 @@
+ // The probes run before ArmCpu has started (its boot core turns platform sleep on), so registration waits for it, up to a minute.
+ void sleepThread(void *, wait_result_t) {
+     thread_set_thread_name(current_thread(), "sheng sleep");
++    gCoverWake = coverWakeEnabled();
+     int rc = -1;
+     for (unsigned tries = 0; tries <= 240; ++tries) {
+         rc = armcpu_sleep_register(&gBoard);
+@@ -325,6 +392,7 @@
+     if (!notifier) {sheng_sleep_stats[0] = -4; IOLog("sheng sleep: no sleep/wake interest\n"); return;}
+ #endif
+     sheng_sleep_stats[0] = 2;
++    if (gCoverWake) IOLog("sheng sleep: cover wake filter enabled (GPIO62)\n");
+     IOLog("sheng sleep: wake sources lid (intid %u) and power (intid %u)%s\n", SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID,
+           sheng_buttons_sleep_check ? "" : ", power key check missing");
+ }
+--- a/package/ShengSleep.h
++++ b/package/ShengSleep.h
+@@ -2,9 +2,11 @@
+ // sheng's wake sources for platform sleep (boot-arg platform-sleep=1; drivers/ArmCpu/ArmCpuSleep.h), the logic ShengSleep.cpp and
+ // ButtonProbe.cpp apply while the boot core waits alone with interrupts masked:
+ // - the lid: the hall sensor on TLMM GPIO 171 (active low: 0 closed), on the TLMM summary interrupt, SPI 208 (INTID 240). Asleep, every
+-//   other pin that interrupts the application processor has its INTR_CFG enable off, so that only the lid can raise the summary. When
++//   other pin that interrupts the application processor has its INTR_CFG enable off, except for a qualified keyboard cover. When
+ //   the lid was closed as the sleep began (or is closed when the wait is prepared), the lid pin is level high while asleep: a lid opened
+ //   before the wait started keeps the interrupt pending, so the wait ends at once.
++// - the keyboard (macOS; sheng-cover-wake=0 opts out): retain GPIO62 only for an attached, unfolded
++//   cover. The regular WN8030 worker must confirm a press before requesting user activity.
+ // - the power key: PMK8550 PON interrupt bit 7, on the SPMI arbiter's interrupt (PDC pin 1, SPI 481, INTID 513). Pressed in its
+ //   real-time status or in its latched status (a short press may be over before the check runs).
+ // The press that woke the system and its release are not reported to macOS. Host-tested by tests/sheng_sleep_host.c.
+@@ -32,7 +34,7 @@
+ #define SHENG_SLEEP_ARMCPU_TIMER 2u
+ #define SHENG_SLEEP_ARMCPU_STORM 3u
+ 
+-enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower};
++enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower, ShengWakeCover};
+ 
+ static inline int sheng_sleep_pin_usable(uint32_t gpio)
+ {
+@@ -81,6 +83,7 @@
+ // wake the system), or nothing (a sleep that did not wait).
+ static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source)
+ {
++    if (source == ShengWakeCover) return "cover-irq"; // candidate only
+     if (source == ShengWakeLid) return "lid";
+     if (source == ShengWakePower) return "power";
+     if (armcpu_reason == SHENG_SLEEP_ARMCPU_TIMER) return "timer";
+--- /dev/null
++++ b/package/ShengCoverWake.h
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// No controller access in the sleep callback. The WN8030 shares a line for
++// typing, touch and housekeeping. Only its regular worker can verify a key.
++#ifndef SHENG_COVER_WAKE_H
++#define SHENG_COVER_WAKE_H
++#include <stdint.h>
++#include "Wn8030.h"
++#define SHENG_COVER_GPIO 62u
++#define SHENG_FOLD_GPIO 172u
++#define SHENG_COVER_ACK 0x80000000u
++#define SHENG_COVER_SEQ 0x7fffffffu
++#define SHENG_COVER_DROP 1u
++#define SHENG_COVER_WAKE 2u
++#define SHENG_COVER_TRIES 3u
++#define SHENG_COVER_CONFIRM_MS 1800ull
++
++static inline int sheng_cover_armable(unsigned misses, uint32_t cfg, uint32_t pending,
++                                      const volatile int32_t *kb, int open, int unfolded)
++{
++    // Match the AP/rising/raw config set by KeyboardProbe, never reprogram it.
++    return misses<SHENG_COVER_TRIES && (cfg & 255u)==0x77u &&
++           !(pending & 1u) && open && unfolded && kb && kb[0]==7 &&
++           (kb[8]&3)==1 && !(kb[9]&3) && kb[10]==1;
++}
++
++// Verify the actual KeyboardCover.cpp report descriptors. Never treat an
++// invalid report/rollover as a release (it would leak repeats of a held key).
++static inline int sheng_cover_press(const uint8_t *r, unsigned n)
++{
++    if (!r) return -1;
++    if (n==WN8030_KEYBOARD_REPORT && r[0]==WN8030_KEYBOARD_ID) {
++        if (r[2]) return -1;
++        int down=r[1]!=0;
++        for (unsigned i=3; i<WN8030_KEYBOARD_REPORT; ++i) {
++            if ((r[i] && r[i]<4) || r[i]>0xa4u) return -1;
++            if (r[i]) down=1;
++        }
++        return down;
++    }
++    if (n==WN8030_CONSUMER_REPORT && r[0]==WN8030_CONSUMER_ID && r[2]<=2)
++        return r[1] || r[2];
++    return -1;
++}
++
++typedef struct {
++    uint32_t seq;
++    uint64_t start_ms;
++    uint8_t waiting, held, confirmed, expired, rechecked;
++} ShengCoverGuard;
++
++// A short press may be decoded and released before PM finishes its handoff.
++// Do not wait for the normal one-second hall poll. Only shorten the worker
++// sleep for a confirmed press of this generation, not the I2C retry deadline.
++static inline uint64_t sheng_cover_deadline(const ShengCoverGuard *g, uint32_t token,
++                                             uint64_t now, uint64_t due)
++{
++    if (!g->waiting || !g->confirmed || !token || token!=g->seq ||
++        now<g->start_ms || now-g->start_ms>=SHENG_COVER_CONFIRM_MS || due<=now) return due;
++    const uint64_t left=SHENG_COVER_CONFIRM_MS-(now-g->start_ms);
++    const uint64_t delta=left<16u ? left : 16u;
++    return due-now>delta ? now+delta : due;
++}
++
++// Single owner: the worker. Track report families only, never key codes.
++// A short tap can finish before HasPoweredOn; the pending activity survives
++// the release. Once accepted, eat repeats until a genuine all-up report.
++static inline unsigned sheng_cover_guard(ShengCoverGuard *g, uint32_t token,
++    uint64_t now, int usable, int sleeping, const uint8_t *r, unsigned len)
++{
++    const uint32_t seq=token & SHENG_COVER_SEQ;
++    if (seq!=g->seq) {
++        g->seq=seq; g->start_ms=now;
++        g->waiting=seq && !(token & SHENG_COVER_ACK);
++        g->held=g->confirmed=g->expired=g->rechecked=0;
++    }
++    if (!seq) return 0;
++    if (!usable || (g->waiting && (now<g->start_ms || now-g->start_ms>=SHENG_COVER_CONFIRM_MS))) {
++        g->waiting=g->confirmed=0;
++        g->expired=1;
++        if (!usable) g->held=0;
++    }
++    if (!usable || (g->expired && sleeping)) return r ? SHENG_COVER_DROP : 0;
++    unsigned action=0;
++    if (r && len) {
++        const unsigned family=r[0]==WN8030_KEYBOARD_ID ? 1u : r[0]==WN8030_CONSUMER_ID ? 2u : 0u;
++        if (g->waiting || (family & g->held)) {
++            action=SHENG_COVER_DROP;
++            const int down=sheng_cover_press(r,len);
++            if (down==1 && g->waiting) {
++                g->confirmed=1;
++                g->held|=family;
++            } else if (down==0) g->held&=(uint8_t)~family;
++        }
++    }
++    if (g->waiting && g->confirmed && !sleeping) {
++        g->waiting=g->confirmed=0;
++        action|=SHENG_COVER_WAKE;
++    }
++    return action;
++}
++#endif
+--- /dev/null
++++ b/package/ShengUiBurst.h
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Limit only NEW CPU6 avoidance during a cool interactive burst. This never
++// writes clocks, votes, voltage, thermal limits or the recommendation mask.
++#ifndef SHENG_UI_BURST_H
++#define SHENG_UI_BURST_H
++#include "ThermalPolicy.h"
++
++#define SHENG_UI_GUARD_NS    96000000ull
++#define SHENG_UI_HID_NS     160000000ull
++#define SHENG_UI_REARM_NS   320000000ull
++#define SHENG_UI_MAX_DT_NS   32000000ull
++typedef struct {
++    uint64_t last_ns, elapsed_ns, quiet_ns, hid_left_ns;
++} ShengUiWindow;
++
++static inline int sheng_ui_cool_sample(const ShengThermalBoostSnapshot *s, uint64_t now_ns) {
++    if (!s || !s->sample_count || !s->sample_ns || s->sample_ns > now_ns ||
++        now_ns - s->sample_ns > 1000000000ull || s->over_any || s->pressure_level) return 0;
++    for (unsigned d=0; d<3; ++d)
++        if (s->lmh_pending[d]!=0 || s->cpu_mc[d]<0 || s->cpu_mc[d]>=75000) return 0;
++    return s->mem_mc>=0 && s->mem_mc<75000 && s->gpu_mc>=0 && s->gpu_mc<75000;
++}
++
++static inline int sheng_ui_delay_park(ShengUiWindow *w, int enabled, unsigned mode,
++    int sched_ready, int boost, int new_hid, int render, int parked, int limited,
++    unsigned prime_busy, unsigned gold_hot, unsigned gpu_busy,
++    const ShengThermalBoostSnapshot *s, uint64_t now_ns, uint64_t dt_ns)
++{
++    if (!w) return 0;
++    const uint64_t last = w->last_ns;
++    w->last_ns = now_ns;
++    const uint64_t gap = last ? now_ns-last : dt_ns;
++    // Defer only when both the sampling interval and the live clock are valid.
++    // Do not replenish a previous window on a bad sample or a short idle gap.
++    if (!enabled || mode!=1u || parked || limited ||
++        !dt_ns || dt_ns>SHENG_UI_MAX_DT_NS || !gap || gap>SHENG_UI_MAX_DT_NS ||
++        !sheng_ui_cool_sample(s,now_ns)) {
++        w->quiet_ns = w->hid_left_ns = 0;
++        if (w->elapsed_ns) w->elapsed_ns=SHENG_UI_GUARD_NS;
++        return 0;
++    }
++    const uint64_t step = dt_ns>gap ? dt_ns : gap;
++    if (w->elapsed_ns) {
++        if (!new_hid && prime_busy<400u && gold_hot<2u && gpu_busy<400u) {
++            w->quiet_ns += dt_ns<gap ? dt_ns : gap;
++            if (w->quiet_ns>=SHENG_UI_REARM_NS) {
++                w->elapsed_ns = w->quiet_ns = w->hid_left_ns = 0;
++                return 0;
++            }
++        } else w->quiet_ns=0;
++        if (w->elapsed_ns>=SHENG_UI_GUARD_NS || step>=SHENG_UI_GUARD_NS-w->elapsed_ns) {
++            w->elapsed_ns=SHENG_UI_GUARD_NS;
++            return 0;
++        }
++        w->elapsed_ns+=step;
++    }
++    w->hid_left_ns = new_hid ? SHENG_UI_HID_NS :
++        (w->hid_left_ns>step ? w->hid_left_ns-step : 0);
++    // A first HID edge can precede the first valid scheduler delta. Retain
++    // only the event lifetime, never defer a mask on an unready sample.
++    if (!sched_ready || !boost || !w->hid_left_ns || !render || prime_busy<500u ||
++        gold_hot<3u || gpu_busy>=400u) return 0;
++    if (!w->elapsed_ns) w->elapsed_ns=step;
++    return 1;
++}
++#endif
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -1223,7 +1223,7 @@
+            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
+-sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
++sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ShengUiBurst.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
+ sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
+ sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
+             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
+@@ -1263,7 +1263,7 @@
+ sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
+ sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
+             'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h',
+-            'ShengSleep.cpp', 'ShengSleep.h', 'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
++            'ShengSleep.cpp', 'ShengSleep.h', 'ShengCoverWake.h', 'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
+             'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
+ if USE_UPSTREAM_QCOM_DEVAUTH:
+     sources += [KITS / 'QcomDevAuth.cpp']

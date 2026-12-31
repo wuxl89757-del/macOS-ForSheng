@@ -1,0 +1,135 @@
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -2,9 +2,24 @@
+ #pragma once
+ // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
++// No default target. Without a build-specific header the partition check always fails.
++#ifdef SHENG_DUAL_PROFILE_HEADER
++#include SHENG_DUAL_PROFILE_HEADER
++#else
++#define SHENG_DUAL_BACKUP_LBA 0ULL
++#define SHENG_DUAL_ANDROID_FIRST 0ULL
++#define SHENG_DUAL_ANDROID_LAST 0ULL
++#define SHENG_DUAL_CACHE_FIRST 0ULL
++#define SHENG_DUAL_CACHE_LAST 0ULL
++#define SHENG_DUAL_MAC_FIRST 0ULL
++#define SHENG_DUAL_MAC_LAST 0ULL
++#define SHENG_DUAL_ROOT_BYTES 0ULL
++#define SHENG_DUAL_MANIFEST {0}
++#endif
++
+ struct RootWindow {
+   char name[32];
+-  uint64_t offset;   // bytes from the start of the userdata partition
++  uint64_t offset;   // bytes from the start of the chosen macos partition
+   uint64_t size;     // bytes
+   uint8_t sha256[32];
+ };
+@@ -56,7 +71,7 @@
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
++// Find the partition named "macos" in LUN 0's primary GPT (4096-byte sectors), then read the
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+@@ -105,8 +120,15 @@
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
+-  bool found = false;
++  // sheng dual install: require a single, dedicated macos extent following Android userdata.
++  // Preserve the existing RootLayout ABI. Do not use userdata as a root fallback.
++  static const char wanted[] = "macos";
++  static const char android[] = "userdata";
++  bool found = false, foundAndroid = false;
++  uint64_t androidEnd = 0;
++  static const char cacheName[] = "sheng_cache";
++  bool foundCache = false;
++  uint64_t androidStart = 0, cacheStart = 0, cacheEnd = 0;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -122,16 +144,34 @@
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+-        match = false;
+-        break;
+-      }
++    bool match = true, androidMatch = true, cacheMatch = true;
++    for (unsigned c = 0; c < 36; ++c) {
++      const uint8_t low = entry[56 + c * 2], high = entry[57 + c * 2];
++      const uint8_t a = c < sizeof (wanted) ? static_cast<uint8_t> (wanted[c]) : 0;
++      const uint8_t b = c < sizeof (android) ? static_cast<uint8_t> (android[c]) : 0;
++      if (high || low != a) match = false;
++      if (high || low != b) androidMatch = false;
++      const uint8_t tag = c < sizeof (cacheName) ? static_cast<uint8_t> (cacheName[c]) : 0;
++      if (high || low != tag) cacheMatch = false;
++    }
++    if (androidMatch) {
++      if (foundAndroid) {
++        *why = "ambiguous Android data";
++        return false;
++      }
++      foundAndroid = true;
++      androidStart = entryFirst;
++      androidEnd = entryLast;
++    }
++    if (cacheMatch) {
++      if (foundCache) { *why = "ambiguous sheng_cache"; return false; }
++      foundCache = true;
++      cacheStart = entryFirst;
++      cacheEnd = entryLast;
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate macos partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -139,8 +179,12 @@
+       found = true;
+     }
+   }
+-  if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++  // Require an exact offline-selected layout. Never reuse Android or cache as a root.
++  if (!found || !foundAndroid || !foundCache || backup != SHENG_DUAL_BACKUP_LBA ||
++      androidStart != SHENG_DUAL_ANDROID_FIRST || androidEnd != SHENG_DUAL_ANDROID_LAST ||
++      cacheStart != SHENG_DUAL_CACHE_FIRST || cacheEnd != SHENG_DUAL_CACHE_LAST ||
++      layout->userdataFirst != SHENG_DUAL_MAC_FIRST || layout->userdataLast != SHENG_DUAL_MAC_LAST) {
++    *why = "sheng dual: unexpected GPT layout";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+@@ -148,7 +192,7 @@
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "macos first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+@@ -169,7 +213,12 @@
+       SHA256_Update (&context, gScratch, 4064);
+       SHA256_Final (digest, &context);
+       layout->manifestStatus = 3;
+-      if (memcmp (digest, gScratch + 4064, 32) == 0) {
++      // Require an independently verified root manifest digest.
++      // Retain all original manifest, object and signed root checks.
++      static const uint8_t expectedShengManifest[32] = SHENG_DUAL_MANIFEST;
++      if (memcmp (digest, gScratch + 4064, 32) == 0 &&
++          memcmp (digest, expectedShengManifest, 32) == 0 && version == 2 &&
++          imageBytes == SHENG_DUAL_ROOT_BYTES) {
+         uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
+         layout->manifestStatus = 4;
+         bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
